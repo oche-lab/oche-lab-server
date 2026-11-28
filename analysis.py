@@ -26,6 +26,9 @@ EXT_MIN_REACH = 0.15         # ...or wrist moving away from the shoulder by this
 EXT_BIG_REACH = 0.35         # ...or by this much even if the elbow angle didn't open
 DIR_WINDOW_S = 0.25          # arm direction at a peak (diagnostics): mean just after minus mean just before
 OPEN_SHARE = 0.5             # a burst counts as a release only if its opening part reaches this share of its peak
+OPEN_SPEED_WIN_S = 0.2       # side-on: fastest elbow opening within this long of a peak...
+OPEN_SPEED_MIN = 120.0       # ...must reach this (deg/s)...
+OPEN_SPEED_REL = 0.3         # ...and this share of the clip's typical (75th percentile) throw
 # Whole-body movement gate (walking to collect darts, stepping in/out of frame). Distances are in torso
 # lengths (non-throwing shoulder to hip), on smoothed landmarks, and never below what the clip's own pose
 # jitter could produce. Only clear walking is rejected: a lean-in, a weight shift or a wobbly ankle is fine.
@@ -266,6 +269,15 @@ def _arm_series(rows, times):
     return ang, reach
 
 
+def opening_speed(ang, t, peak, win=OPEN_SPEED_WIN_S):
+    """Fastest elbow opening (deg/s, smoothed angle) within win seconds of the peak, None if not measurable."""
+    if ang is None or len(t) < 3:
+        return None
+    v = np.gradient(ang, t)
+    m = (t >= t[peak] - win) & (t <= t[peak] + win) & np.isfinite(v)
+    return float(np.max(v[m])) if m.any() else None
+
+
 def _side_mean(v, t, lo, hi):
     m = (t >= lo) & (t <= hi) & ~np.isnan(v)
     return float(np.mean(v[m])) if m.any() else None
@@ -382,7 +394,8 @@ REJECT_LABELS = {'walking (hips moved sideways)': 'walking', 'walking towards / 
                  'away from the throwing position': 'away from the oche',
                  'arm folding back (take-back or raising to aim)': 'take-back/raise',
                  'no forward arm extension': 'no extension', 'too small': 'too small',
-                 'double peak of a nearby throw': 'merged', 'over the dart limit': 'over limit'}
+                 'double peak of a nearby throw': 'merged', 'over the dart limit': 'over limit',
+                 'slow arm movement (raising to aim)': 'slow raise'}
 
 
 def body_movement(body, times, peak):
@@ -462,12 +475,12 @@ def segment_throws(rows, view='side', max_throws=None):
         thr = adaptive_threshold(sig) if sig.max() > 0 else adaptive_threshold(raw_sig)
         candidates = [{'index': int(p), 'time_s': round(float(t[p]), 3), 'speed': round(float(raw_sig[p]), 3),
                        'reason': why[p]} for p in bursts(raw_sig, thr) if moving[p]]
-        live = bursts(sig, thr, spans=True) if sig.max() > 0 else []
         # 2. Direction: a release opens the arm; a take-back or raising the hand to aim folds it. Each burst is
         #    placed at its fastest *opening* moment (a quick raise-and-throw is one burst); bursts that only
         #    fold the arm are dropped.
         series = _arm_series(rows, times)
         opening = opening_mask(rows, times, series)
+        live = bursts(sig, thr, spans=True) if sig.max() > 0 else []
         cand = []
         for i, j, p in live:
             sub = np.where(opening[i:j + 1], sig[i:j + 1], 0.0)
@@ -480,6 +493,19 @@ def segment_throws(rows, view='side', max_throws=None):
                 c['reason'] = 'arm folding back (take-back or raising to aim)'
             else:
                 cand.append(c)
+        # 3a. Side-on: a release snaps the elbow open (hundreds of deg/s even at 15 fps); raising the dart to aim
+        #     opens it slowly. Calibration 0.10.0: raises from chest height were counted as throws.
+        if view != 'front' and cand:
+            ospeed = {c['index']: opening_speed(series[0], t, c['index']) for c in cand}
+            known = [v for v in ospeed.values() if v is not None]
+            if known:
+                ref = float(np.percentile(known, 75))
+                bar = max(OPEN_SPEED_MIN, OPEN_SPEED_REL * ref)
+                slow = [c for c in cand if ospeed[c['index']] is not None and ospeed[c['index']] < bar]
+                if len(slow) < len(cand):
+                    for c in slow:
+                        c['reason'] = 'slow arm movement (raising to aim)'
+                    cand = [c for c in cand if c not in slow]
         # 3. Side-on: the arm must extend forward (if nothing passes, tracking is too rough to judge).
         if view != 'front' and cand:
             fwd = [c for c in cand if is_forward_throw(rows, times, c['index'])]
@@ -531,6 +557,18 @@ def segment_throws(rows, view='side', max_throws=None):
                       'candidates': debug['candidates'] if debug else []}}
 
 
+def travel(points):
+    """Largest distance from the median position of a smoothed track (3-sample median, then 3-sample mean).
+    Calibration 0.10.0: the raw max of per-frame landmarks mostly measured pose jitter (a still head read as moving)."""
+    pts = [p for p in points if p is not None]
+    if len(pts) < 3:
+        return None
+    a = np.array(pts, dtype=float)
+    med = np.array([np.median(a[max(0, k - 1):k + 2], axis=0) for k in range(len(a))])
+    sm = np.array([np.mean(med[max(0, k - 1):k + 2], axis=0) for k in range(len(med))])
+    return float(np.max(np.linalg.norm(sm - np.median(sm, axis=0), axis=1)))
+
+
 def _spread(points):
     if len(points) < 2:
         return None
@@ -549,11 +587,17 @@ def summarise_throw(rows, indices, number, peak_index=None, wrist_speed=None):
         peak_t = rows[peak_index]['time_s']
         if wrist_speed is not None and not np.isnan(wrist_speed[peak_index]):
             peak_v = round(float(wrist_speed[peak_index]), 3)
+    ul = [float(np.hypot(r['points']['elbow'][0] - r['points']['shoulder'][0], r['points']['elbow'][1] - r['points']['shoulder'][1]))
+          for r in subset if r['points'].get('elbow') is not None and r['points'].get('shoulder') is not None]
+    ulen = float(np.median(ul)) if ul else None
+    head_tr = travel(head)
     return {'throw': number, 'start_s': subset[0]['time_s'], 'end_s': subset[-1]['time_s'],
             'peak_time_s': peak_t, 'peak_wrist_speed': peak_v,
             'elbow_angle_mean_deg': round(float(np.mean(angles)), 1) if angles else None,
             'elbow_angle_range_deg': round(float(np.ptp(angles)), 1) if angles else None,
-            'head_motion_relative_normalized': _spread(head),
+            'head_motion_relative_normalized': None if head_tr is None else round(head_tr, 4),
+            # 0.10.0: head travel relative to the throwing shoulder in upper-arm lengths (camera-distance independent)
+            'head_motion_ul': None if head_tr is None or not ulen else round(head_tr / ulen, 3),
             'elbow_motion_normalized': _spread(elbow),
             'wrist_motion_normalized': _spread(wrist),
             'valid_frames': len(angles),
@@ -567,7 +611,7 @@ def _pt(p):
     return None if p is None else [round(float(p[0]), 4), round(float(p[1]), 4)]
 
 
-def throw_path(subset):
+def throw_path(subset, geo=None):
     """Compact per-frame arm path for one throw window (normalised image coords, y down).
 
     Lets the app draw the wrist path and compare upper-arm angle / release height between throws.
@@ -576,9 +620,13 @@ def throw_path(subset):
     each [x, y] or None. Coordinates are normalised to the upright frame, the same frame as the overlay film.
     """
     out = []
-    for r in subset:
+    angles = None
+    if geo is not None:  # angles from the square-unit rows (same frames)
+        by_idx = {g['frame_idx']: g.get('elbow_angle_deg') for g in geo}
+        angles = [by_idx.get(r['frame_idx']) for r in subset]
+    for n, r in enumerate(subset):
         pts = r['points']
-        a = r.get('elbow_angle_deg')
+        a = r.get('elbow_angle_deg') if angles is None else angles[n]
         out.append({'t': r['time_s'], 's': _pt(pts.get('shoulder')), 'e': _pt(pts.get('elbow')),
                     'w': _pt(pts.get('wrist')), 'a': None if a is None else round(float(a), 1),
                     'h': _pt(pts.get('head')), 'o': _pt(pts.get('other_shoulder')), 'p': _pt(pts.get('hip'))})
@@ -654,6 +702,7 @@ HEAD_DRIFT_HIGH = 0.03          # head-vs-shoulder shift between set-up and rele
 ELBOW_DROP_HIGH = 0.04          # elbow moves this much lower in the image by release (normalised y)
 FOLLOW_THROUGH_MIN_DEG = 150    # max elbow extension after release below this = short follow-through
 BACKSWING_MIN_FLEX_DEG = 15     # take-back must close the elbow at least this much vs set-up to count
+BACK_PLATEAU_DEG = 4.0          # samples within this of the most-flexed angle are the same take-back hold (calibration 0.10.0)
 
 
 def _angle(rows, i):
@@ -680,6 +729,12 @@ def pick_phases(rows, indices, peak_index=None, wrist_speed=None):
     out = {}
     flex = [i for i in before if _angle(rows, i) is not None]
     back = min(flex, key=lambda i: _angle(rows, i)) if flex else None
+    if back is not None:  # full take-back = when the arm ARRIVES there: earliest sample of the plateau around the minimum
+        lo = _angle(rows, back) + BACK_PLATEAU_DEG
+        k = flex.index(back)
+        while k > 0 and _angle(rows, flex[k - 1]) <= lo:
+            k -= 1
+        back = flex[k]
     pre = [i for i in before if back is None or i < back]
     setup = min(pre, key=lambda i: (np.inf if np.isnan(speed[i]) else speed[i], i)) if pre else None
     if back is not None and setup is not None and _angle(rows, setup) is not None \
@@ -715,6 +770,149 @@ def _arm_at(rows, idx, i, k=2):
     return out
 
 
+
+# ---- calibrated phase values (0.10.0) ---------------------------------------------------------------------
+# Calibration against synthetic throws with known angles (calibration/ and docs/analysis-calibration.md) showed
+# that single samples at ~15 fps are the main error source: the elbow opens ~1000 deg/s through release, so the
+# nearest sample can be 50 deg off. Release values are therefore interpolated at a sub-sample release time
+# (parabolic peak of the elbow-opening speed side-on, of the hand speed front-on); set-up, take-back and
+# follow-through angles use the hold around the picked sample instead of one noisy frame.
+def _series_t(rows, order):
+    return np.array([rows[i]['time_s'] for i in order], dtype=float)
+
+
+def release_time(rows, order, rel, view='side'):
+    """(t_star, i0, i1, frac): sub-sample release time and the two rows it lies between (t = lerp by frac)."""
+    if rel is None or rel not in order or len(order) < 3:
+        return (rows[rel]['time_s'] if rel is not None else None), rel, rel, 0.0
+    t = _series_t(rows, order)
+    if view != 'front':
+        v = np.array([np.nan if _angle(rows, i) is None else _angle(rows, i) for i in order], dtype=float)
+        v = interpolate_gaps(v, t, max_gap_s=0.15)
+        sp = np.gradient(v, t)                      # opening speed (deg/s), + = extending
+    else:
+        w = _series([rows[i]['points'].get('wrist') for i in order]) - _series([rows[i]['points'].get('shoulder') for i in order])
+        w = interpolate_gaps(w, t, max_gap_s=0.15)
+        sp = np.linalg.norm(np.gradient(w, t, axis=0), axis=1)
+    p = order.index(rel)
+    cand = [k for k in (p - 1, p, p + 1) if 0 <= k < len(order) and np.isfinite(sp[k])]
+    if not cand:
+        return rows[rel]['time_s'], rel, rel, 0.0
+    k = max(cand, key=lambda k: sp[k])
+    d = 0.0
+    if 0 < k < len(order) - 1 and np.isfinite(sp[k - 1]) and np.isfinite(sp[k + 1]):
+        den = sp[k - 1] - 2 * sp[k] + sp[k + 1]
+        if den < 0:
+            d = float(np.clip(0.5 * (sp[k - 1] - sp[k + 1]) / den, -0.5, 0.5))
+    ts = t[k] + (d * (t[k + 1] - t[k]) if d > 0 else d * (t[k] - t[k - 1]) if k > 0 else 0.0)
+    j = int(np.clip(np.searchsorted(t, ts, side='right') - 1, 0, len(order) - 2))
+    frac = float(np.clip((ts - t[j]) / (t[j + 1] - t[j]), 0.0, 1.0)) if t[j + 1] > t[j] else 0.0
+    return float(ts), order[j], order[j + 1], frac
+
+
+def _lerp(a, b, frac):
+    if a is None and b is None:
+        return None
+    if a is None or b is None:
+        return a if b is None else b
+    return a + (b - a) * frac
+
+
+def _hold_angle(rows, order, i, before=None, after=None, k=1):
+    """Median elbow angle over row i and its k neighbours within [before, after] (a hold, not one jittery frame)."""
+    if i is None:
+        return None
+    p = order.index(i)
+    vals = []
+    for j in order[max(0, p - k):p + k + 1]:
+        if (before is not None and j >= before) or (after is not None and j <= after):
+            continue
+        a = _angle(rows, j)
+        if a is not None:
+            vals.append(a)
+    return float(np.median(vals)) if vals else _angle(rows, i)
+
+
+def _follow_angle(rows, order, rel, follow):
+    """Follow-through extension: largest 3-sample median after release (one jittery frame can't set the max)."""
+    if follow is None:
+        return None
+    after = [j for j in order if rel is None or j > rel]
+    vals = [_angle(rows, j) for j in after]
+    med = [float(np.median([v for v in vals[max(0, n - 1):n + 2] if v is not None]))
+           for n in range(len(vals)) if any(v is not None for v in vals[max(0, n - 1):n + 2])]
+    return max(med) if med else _angle(rows, follow)
+
+
+def phase_values(rows, indices, phases, view='side'):
+    """Calibrated elbow angles and times per phase: {'elbow': {...}, 't': {...}, 'rel': (t, i0, i1, frac)}."""
+    order = sorted(int(i) for i in indices)
+    s_i, b_i, r_i, f_i = (phases.get(k) for k in ('setup', 'backswing', 'release', 'follow_through'))
+    rel = release_time(rows, order, r_i, view) if r_i is not None else (None, None, None, 0.0)
+    el = {}
+    if s_i is not None:
+        el['setup'] = _hold_angle(rows, order, s_i, before=b_i if b_i is not None else r_i)
+    if b_i is not None:
+        # The take-back hold: 3-sample medians (so one frame where the pose collapses, e.g. the hand passing the face,
+        # can't set the minimum) within BACK_PLATEAU_DEG of their minimum, between set-up and release.
+        lo_i = s_i if s_i is not None else order[0]
+        hi_i = r_i if r_i is not None else order[-1] + 1
+        win = [j for j in order if lo_i <= j < hi_i]
+        raw_a = {j: _angle(rows, j) for j in order}
+        med = []
+        for j in win:
+            p = order.index(j)
+            v = [raw_a[k] for k in order[max(0, p - 1):p + 2] if raw_a[k] is not None]
+            if v:
+                med.append(float(np.median(v)))
+        if med:
+            a0 = min(med)
+            el['backswing'] = float(np.median([v for v in med if v <= a0 + BACK_PLATEAU_DEG]))
+        else:
+            el['backswing'] = _angle(rows, b_i)
+    if r_i is not None:
+        el['release'] = _lerp(_angle(rows, rel[1]), _angle(rows, rel[2]), rel[3])
+    if f_i is not None:
+        el['follow_through'] = _follow_angle(rows, order, r_i, f_i)
+    t = {k: rows[i]['time_s'] for k, i in phases.items() if i is not None}
+    if rel[0] is not None:
+        t['release'] = rel[0]
+    return {'elbow': el, 't': t, 'rel': rel, 'order': order}
+
+
+def _forward_sign(rows, idx, phases):
+    """+1 if the hand finishes to the right of the shoulder after release (board on the right of the frame), else -1."""
+    for name in ('follow_through', 'release'):
+        i = phases.get(name)
+        if i is None:
+            continue
+        sh, _, wr = _arm_at(rows, idx, i)
+        if sh is not None and wr is not None and abs(wr[0] - sh[0]) > 1e-6:
+            return 1.0 if wr[0] > sh[0] else -1.0
+    return 1.0
+
+
+def _arm_angles(sh, el, wr, fwd=1.0):
+    """(upper arm below horizontal, forearm above horizontal), unfolded: 0 = pointing at the board, 180 = away."""
+    upper = fore = None
+    if sh is not None and el is not None:
+        upper = float(np.degrees(np.arctan2(el[1] - sh[1], (el[0] - sh[0]) * fwd)))
+    if el is not None and wr is not None:
+        fore = float(np.degrees(np.arctan2(el[1] - wr[1], (wr[0] - el[0]) * fwd)))
+    return upper, fore
+
+
+def _fold(v):
+    """Fold an unfolded arm angle to the reported convention (measured from the nearer horizontal, -90..90)."""
+    if v is None:
+        return None
+    return 180 - v if v > 90 else (-180 - v if v < -90 else v)
+
+
+def _height(sh, el, wr, ulen):
+    return (sh[1] - wr[1]) / ulen if sh is not None and wr is not None and ulen else None
+
+
 def throw_mechanics(rows, indices, phases, view='side'):
     """Phase-by-phase arm angles and timing for one throw (2D, experimental). Additive output for the app's review.
 
@@ -731,20 +929,24 @@ def throw_mechanics(rows, indices, phases, view='side'):
     ul = [float(np.linalg.norm(np.subtract(rows[i]['points']['elbow'], rows[i]['points']['shoulder']))) for i in idx
           if rows[i]['points'].get('elbow') is not None and rows[i]['points'].get('shoulder') is not None]
     ulen = float(np.median(ul)) if ul else None
+    pv = phase_values(rows, indices, phases, view)
+    fwd = _forward_sign(rows, idx, phases)
     out_ph = {}
     for name in PHASES:
         i = phases.get(name)
         if i is None or (name == 'setup' and i == phases.get('backswing')):
             continue
-        sh, el, wr = _arm_at(rows, idx, i)
-        upper = fore = height = None
-        if sh is not None and el is not None:
-            upper = np.degrees(np.arctan2(el[1] - sh[1], abs(el[0] - sh[0]) + 1e-9))
-        if el is not None and wr is not None:
-            fore = np.degrees(np.arctan2(el[1] - wr[1], abs(wr[0] - el[0]) + 1e-9))
-        if sh is not None and wr is not None and ulen:
-            height = (sh[1] - wr[1]) / ulen
-        out_ph[name] = {'t': rows[i]['time_s'], 'elbow_deg': None if front else _angle(rows, i),
+        if name == 'release':  # interpolated at the sub-sample release time
+            _, i0, i1, frac = pv['rel']
+            a0, a1 = _arm_angles(*_arm_at(rows, idx, i0), fwd), _arm_angles(*_arm_at(rows, idx, i1), fwd)
+            upper, fore = (_fold(_lerp(a0[k], a1[k], frac)) for k in (0, 1))
+            h0, h1 = _height(*_arm_at(rows, idx, i0), ulen), _height(*_arm_at(rows, idx, i1), ulen)
+            height = _lerp(h0, h1, frac)
+        else:
+            sh, el, wr = _arm_at(rows, idx, i)
+            upper, fore = (_fold(v) for v in _arm_angles(sh, el, wr, fwd))
+            height = _height(sh, el, wr, ulen)
+        out_ph[name] = {'t': round(pv['t'].get(name, rows[i]['time_s']), 3), 'elbow_deg': None if front else _r(pv['elbow'].get(name)),
                         'upper_arm_deg': None if front else _r(upper), 'forearm_deg': None if front else _r(fore),
                         'wrist_height': _r(height, 3)}
     t = {k: v['t'] for k, v in out_ph.items()}
@@ -756,9 +958,9 @@ def throw_mechanics(rows, indices, phases, view='side'):
         drop = _r(rel['upper_arm_deg'] - ref['upper_arm_deg'])
     shoulders = [rows[i]['points']['shoulder'] for i in sorted(idx) if rows[i]['points'].get('shoulder') is not None]
     shift = None
-    if len(shoulders) >= 3 and ulen:
-        a = np.array(shoulders, dtype=float)
-        shift = _r(float(np.max(np.linalg.norm(a - np.median(a, axis=0), axis=1))) / ulen, 3)
+    tr = travel(shoulders)
+    if tr is not None and ulen:
+        shift = _r(tr / ulen, 3)
     return {'phases': out_ph,
             # Front-on, the take-back moves towards the camera and is picked from a foreshortened elbow angle,
             # so its timing is not reliable: reported as None rather than a misleading number.
@@ -846,6 +1048,14 @@ def throw_details(rows, indices, phases, view='side', frame=None):
     s_i, b_i, r_i, f_i = (phases.get(k) for k in ('setup', 'backswing', 'release', 'follow_through'))
     T = lambda i: rows[i]['time_s'] if i is not None else None
     U = lambda v: None if v is None or not unit else round(float(v) / unit, 3)
+    # Calibrated phase values (same as throw_mechanics): take-back hold, interpolated release time / angle, follow max.
+    pv = phase_values(rows, order, phases, view)
+    t_rel, r0, r1, rf = pv['rel']
+    def at_rel(tr):  # a joint at the interpolated release time
+        a, b = _at(tr, r0, order), _at(tr, r1, order)
+        if a and b:
+            return (a[0] + (b[0] - a[0]) * rf, a[1] + (b[1] - a[1]) * rf)
+        return a or b
     # which way is "towards the board" side-on: where the hand ends up relative to the shoulder after release
     fwd = 1.0
     a_sh, a_w = _at(sh, f_i if f_i is not None else r_i, order), _at(wr, f_i if f_i is not None else r_i, order)
@@ -858,8 +1068,8 @@ def throw_details(rows, indices, phases, view='side', frame=None):
     # pull-back
     pb = {'elbow_deg': None, 'depth_deg': None, 'hand_dist': None, 'duration_s': None, 'pause_s': None, 't': T(b_i)}
     if not front and b_i is not None:
-        pb['elbow_deg'] = _r(_angle(rows, b_i))
-        a_s = _angle(rows, s_i) if s_i is not None else None
+        pb['elbow_deg'] = _r(pv['elbow'].get('backswing', _angle(rows, b_i)))
+        a_s = pv['elbow'].get('setup') if s_i is not None else None
         pb['depth_deg'] = _r(a_s - pb['elbow_deg']) if a_s is not None and pb['elbow_deg'] is not None else None
         p_s, p_w = _at(sh, b_i, order), _at(wr, b_i, order)
         pb['hand_dist'] = U(np.hypot(p_w[0] - p_s[0], p_w[1] - p_s[1])) if p_s and p_w else None
@@ -891,16 +1101,17 @@ def throw_details(rows, indices, phases, view='side', frame=None):
         hm['dy'] = U(h_s[1] - h_r[1])             # + = head rose
 
     # release
-    rl = {'height': None, 'angle_deg': None, 'elbow_deg': None, 'timing_s': None, 'lateral': None, 't': T(r_i)}
+    rl = {'height': None, 'angle_deg': None, 'elbow_deg': None, 'timing_s': None, 'lateral': None,
+          't': _r(t_rel, 3) if t_rel is not None else T(r_i)}
     if r_i is not None:
-        a, w = _at(sh, r_i, order), _at(wr, r_i, order)
+        a, w = (at_rel(sh), at_rel(wr)) if not front else (_at(sh, r_i, order), _at(wr, r_i, order))
         rl['height'] = U(a[1] - w[1]) if a and w else None
         if not front:
-            e = _at(el, r_i, order)
+            e = at_rel(el)
             if e and w:
                 rl['angle_deg'] = _r(np.degrees(np.arctan2(e[1] - w[1], abs(w[0] - e[0]) + 1e-9)))
-            rl['elbow_deg'] = _r(_angle(rows, r_i))
-            rl['timing_s'] = _r(T(r_i) - T(b_i), 3) if b_i is not None else None
+            rl['elbow_deg'] = _r(pv['elbow'].get('release'))
+            rl['timing_s'] = _r(t_rel - T(b_i), 3) if b_i is not None and t_rel is not None else None
         elif a and w:
             rl['lateral'] = U((w[0] - a[0]) * out_sign)
 
@@ -931,12 +1142,12 @@ def throw_details(rows, indices, phases, view='side', frame=None):
     sh_ = lambda a, b: U((b - a) * hsign) if a is not None and b is not None else None
     bd['shift_pre'], bd['shift_during'], bd['shift_after'] = sh_(x0, xs), sh_(xs, xr), sh_(xr, xe)
     if front:
-        bd['shoulder_tilt_deg'] = _r(_tilt(rows, r_i))
+        bd['shoulder_tilt_deg'] = _r(_tilt(rows, r_i, frame[0] if frame else None, set(order)))
 
     # follow-through
     ft = {'extension_deg': None, 'hold_s': None, 'direction': None, 't': T(f_i)}
     if f_i is not None:
-        ft['extension_deg'] = None if front else _r(_angle(rows, f_i))
+        ft['extension_deg'] = None if front else _r(pv['elbow'].get('follow_through'))
         ft['hold_s'] = _hold(wr, order, f_i, unit, rows, True)
         if front:
             a, w = _at(sh, f_i, order), _at(wr, f_i, order)
@@ -1095,13 +1306,25 @@ def _near(rows, idx, i, key, k=2):
     return None, None
 
 
-def _tilt(rows, i):
+def _tilt(rows, i, width=None, idx=None):
+    """Shoulder-line tilt (deg, + = throwing shoulder lower) at row i.
+
+    0.10.0: players stand angled to a front-on camera, so the shoulders look narrow and a few pixels of landmark
+    jitter in height became many degrees of "tilt" (calibration: ~8-15 deg error). With the body frame's real
+    shoulder width the run is the true width, and the reading is the median of row i and its neighbours."""
     if i is None:
         return None
-    s, o = rows[i]['points'].get('shoulder'), rows[i]['points'].get('other_shoulder')
-    if s is None or o is None or abs(s[0] - o[0]) < 1e-6:
-        return None
-    return float(np.degrees(np.arctan2(s[1] - o[1], abs(s[0] - o[0]))))  # + = throwing shoulder lower
+    rows_i = [i] if idx is None else [j for j in (i - 1, i, i + 1) if j in idx]
+    vals = []
+    for j in rows_i:
+        s, o = rows[j]['points'].get('shoulder'), rows[j]['points'].get('other_shoulder')
+        if s is None or o is None:
+            continue
+        run = max(abs(s[0] - o[0]), width or 0.0)
+        if run < 1e-6:
+            continue
+        vals.append(float(np.degrees(np.arctan2(s[1] - o[1], run))))
+    return float(np.median(vals)) if vals else None
 
 
 def head_sway(rows, idx, start, release, frame):
@@ -1131,7 +1354,7 @@ def front_metrics(rows, indices, phases, frame):
         dx, dy = (w_r[0] - e_r[0]) * frame[1], e_r[1] - w_r[1]
         forearm = round(float(np.degrees(np.arctan2(dx, max(abs(dy), 1e-6)))), 1)  # + = hand outside the elbow
     sway = head_sway(rows, idx, s, r, frame)
-    ts, tr = _tilt(rows, s), _tilt(rows, r)
+    ts, tr = _tilt(rows, s, frame[0], idx), _tilt(rows, r, frame[0], idx)
     lean = round(tr - ts, 1) if ts is not None and tr is not None else None
     return {'elbow_flare': lateral(e_r, sh_r, frame), 'wrist_line_release': lateral(w_r, sh_w, frame),
             'forearm_deviation_deg': forearm, 'head_sway': sway, 'shoulder_tilt_change_deg': lean,

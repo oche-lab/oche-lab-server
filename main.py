@@ -18,11 +18,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 
 from analysis import (TIPS_NOTE, body_frame, build_review, front_metrics, front_session_tips, front_throw_tips,
-                      pick_phases, segment_throws, session_tips, summarise_throw, throw_details, throw_mechanics, throw_tips)
+                      pick_phases, segment_throws, session_tips, summarise_throw, throw_details, throw_mechanics, throw_path,
+                      throw_tips)
 from annotate import open_video, render_key_frames, render_overlay_video, upright
 import guard
 
-VERSION = '0.9.9'
+VERSION = '0.10.0'
 log = logging.getLogger('oche.detect')
 logging.basicConfig(level=logging.INFO)
 VIEWS = ('side', 'front')   # camera angle: side-on (default) or front-on
@@ -76,11 +77,15 @@ def cleanup_disk():
         shutil.rmtree(d, ignore_errors=True)
 
 
-def angle(a, b, c):
+def angle(a, b, c, aspect=None):
+    """Angle at b (degrees). Points are normalised image coords (x / width, y / height); with the frame aspect
+    (width / height) x is rescaled so both axes use the same unit. Without that, a 16:9 landscape clip squashes
+    horizontal distances by 0.56 and every angle is wrong (calibration 0.10.0)."""
     if any(x is None for x in (a, b, c)):
         return None
-    v = np.array(a) - np.array(b)
-    w = np.array(c) - np.array(b)
+    k = np.array([aspect or 1.0, 1.0])
+    v = (np.array(a) - np.array(b)) * k
+    w = (np.array(c) - np.array(b)) * k
     denom = np.linalg.norm(v) * np.linalg.norm(w)
     if denom < 1e-8:
         return None
@@ -91,13 +96,91 @@ def dist(a, b):
     return None if a is None or b is None else float(np.linalg.norm(np.array(a) - np.array(b)))
 
 
-# LOW_MEM=1 (e.g. Render free tier: 512 MB, 0.1 CPU) uses the lite pose model on smaller frames.
+# LOW_MEM=1 (e.g. a 512 MB host) uses the lite pose model on smaller frames.
 LOW_MEM = os.environ.get('LOW_MEM', '').lower() in ('1', 'true', 'yes')
 MODEL_COMPLEXITY = 0 if LOW_MEM else 1
 MAX_POSE_DIM = 640 if LOW_MEM else 960
 
 
-def extract_rows(path, arm='right', on_progress=None):
+# Every landmark we read, for BOTH sides: MediaPipe often swaps left/right labels on a side-on (profile) view, so
+# the throwing arm is chosen from the motion after the pass instead of trusting the labels (calibration 0.10.0).
+LANDMARKS_USED = sorted({i for k in ARM_KEYS.values() for i in k.values()})
+VIS_MIN = 0.55
+JERK_RATIO = 2.0      # side-on: the labelled throwing arm must be this much jerkier than the other side to swap
+JERK_MIN = 0.05       # ...and jerky in absolute terms (median frame-to-frame change of velocity, upper-arm lengths)
+JUMP_RATIO = 2.5      # or its big jumps (90th percentile of the same measure) this much bigger than the other side's
+JUMP_MIN = 0.3        # ...and big in absolute terms (a tracked arm peaks at ~0.08-0.28 during real throw accelerations)
+OTHER_SWING_MIN = 60  # never swap unless the other side's elbow really opens and closes (deg, 5th-95th percentile)
+
+
+def _p(lm, i):
+    v = lm.get(i)
+    return None if v is None or v[2] < VIS_MIN else [round(v[0], 5), round(v[1], 5)]
+
+
+def _swap_lm(lm):
+    pairs = {11: 12, 12: 11, 13: 14, 14: 13, 15: 16, 16: 15, 23: 24, 24: 23, 27: 28, 28: 27}
+    return {pairs.get(i, i): v for i, v in lm.items()}
+
+
+def _jerk(frames, k, aspect, q=50):
+    """q-th percentile of |second difference| of the wrist and elbow (relative to the shoulder), in upper-arm lengths
+    per frame. A tracked arm moves smoothly between 15 fps samples; an arm hidden behind the body is guessed and jumps."""
+    rel, ul = [], []
+    for lm in frames:
+        pts = [_p(lm, k[n]) if lm else None for n in ('shoulder', 'elbow', 'wrist')]
+        if any(p is None for p in pts):
+            rel.append(None)
+            continue
+        s, e, w = (np.array([p[0] * aspect, p[1]]) for p in pts)
+        rel.append(np.concatenate([w - s, e - s]))
+        ul.append(float(np.linalg.norm(e - s)))
+    acc = [np.linalg.norm(a - 2 * b + c) / 2 for a, b, c in zip(rel, rel[1:], rel[2:])
+           if a is not None and b is not None and c is not None]
+    if len(acc) < 10 or not ul or np.median(ul) < 1e-6:
+        return None
+    return float(np.percentile(acc, q)) / float(np.median(ul))
+
+
+def _swing(frames, k, aspect):
+    """5th-95th percentile range of the elbow angle (deg) for one side: a throwing arm opens and closes ~90-120°."""
+    ang = []
+    for lm in frames:
+        pts = [_p(lm, k[n]) if lm else None for n in ('shoulder', 'elbow', 'wrist')]
+        if all(p is not None for p in pts):
+            a = angle(*pts, aspect=aspect)
+            if a is not None:
+                ang.append(a)
+    return float(np.percentile(ang, 95) - np.percentile(ang, 5)) if len(ang) >= 10 else None
+
+
+def align_sides(frames, arm='right', aspect=1.0, view='side'):
+    """Make ARM_KEYS[arm] read the arm that is actually tracked as the throwing arm.
+
+    Side-on, the throwing arm faces the camera and the other arm is hidden behind the body. MediaPipe still returns
+    a guess for the hidden arm, and on profile views it can label the two sides the wrong way round, in which case
+    the "throwing arm" landmarks are the hidden guess: they jump from frame to frame and every angle is garbage
+    (calibration: a mannequin filmed side-on was labelled mirrored in every frame). So side-on, if the labelled arm
+    is much jerkier than the other side, the sides are swapped for the whole clip. Front-on the face makes labels
+    reliable and both arms are visible, so labels are kept. Returns (frames, info)."""
+    keys = ARM_KEYS[arm]
+    other = ARM_KEYS['left' if arm == 'right' else 'right']
+    j_lab, j_oth = _jerk(frames, keys, aspect), _jerk(frames, other, aspect)
+    flipped = False
+    if view != 'front' and j_lab is not None and j_oth is not None:
+        jumpy = j_lab > JERK_MIN and j_lab > JERK_RATIO * j_oth
+        if not jumpy:  # a mostly still guess that jumps now and then (seen at 360p): compare the big jumps
+            p_lab, p_oth = _jerk(frames, keys, aspect, 90), _jerk(frames, other, aspect, 90)
+            jumpy = p_lab is not None and p_oth is not None and p_lab > JUMP_MIN and p_lab > JUMP_RATIO * p_oth
+        sw = _swing(frames, other, aspect)
+        flipped = bool(jumpy and sw is not None and sw >= OTHER_SWING_MIN)
+    if flipped:
+        frames = [_swap_lm(lm) if lm else lm for lm in frames]
+    return frames, {'side_flipped': bool(flipped),
+                    'jerk': [None if j_lab is None else round(j_lab, 3), None if j_oth is None else round(j_oth, 3)]}
+
+
+def extract_rows(path, arm='right', on_progress=None, info=None, view='side'):
     """Run MediaPipe Pose on sampled frames. Returns (rows, fps). Heavy imports stay local."""
     import mediapipe as mp
     keys = ARM_KEYS[arm]
@@ -112,7 +195,7 @@ def extract_rows(path, arm='right', on_progress=None):
         raise ValueError('Video is longer than 60 seconds. Trim it and try again.')
     # Sample <= 15 frames per second; this is NOT high-speed release analysis.
     stride = max(1, round(fps / 15))
-    rows = []
+    frames, meta = [], []
     pose_api = mp.solutions.pose
     with pose_api.Pose(static_image_mode=False, model_complexity=MODEL_COMPLEXITY, min_detection_confidence=0.55,
                        min_tracking_confidence=0.5) as pose:
@@ -132,36 +215,57 @@ def extract_rows(path, arm='right', on_progress=None):
                 scale = MAX_POSE_DIM / max(h, w)
                 frame = cv2.resize(frame, None, fx=scale, fy=scale)
             result = pose.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-            coords, conf = {}, None
-            for key, landmark_idx in keys.items():
-                if result.pose_landmarks:
-                    p = result.pose_landmarks.landmark[landmark_idx]
-                    coords[key] = [round(p.x, 5), round(p.y, 5)] if p.visibility >= 0.55 else None
-                else:
-                    coords[key] = None
-            if result.pose_landmarks:  # arm landmark confidence: throws seen through a blurry/partial pose are rejected
-                lm = result.pose_landmarks.landmark
-                conf = round(float(np.mean([lm[keys[k]].visibility for k in ('shoulder', 'elbow', 'wrist')])), 3)
-            row = make_row(idx, fps, coords)
-            row['conf'] = conf
-            row['aspect'] = round(w / h, 4) if h else None  # upright frame width / height (front-on body scale)
-            rows.append(row)
+            lm = None
+            if result.pose_landmarks:
+                L = result.pose_landmarks.landmark
+                lm = {i: (L[i].x, L[i].y, L[i].visibility) for i in LANDMARKS_USED}
+            frames.append(lm)
+            meta.append((idx, round(w / h, 4) if h else None))
             idx += 1
-            if on_progress and len(rows) % 10 == 0:
+            if on_progress and len(frames) % 10 == 0:
                 on_progress(min(1.0, idx / max(count, 1)))
-            if len(rows) > 1200:
+            if len(frames) > 1200:
                 break
     cap.release()
+    aspect = next((a for _, a in meta if a), 1.0)
+    frames, side_info = align_sides(frames, arm, aspect, view)
+    if info is not None:
+        info.update(side_info)
+    rows = []
+    for lm, (fi, asp) in zip(frames, meta):
+        coords = {key: (_p(lm, i) if lm else None) for key, i in keys.items()}
+        row = make_row(fi, fps, coords, asp)
+        # arm landmark confidence: throws seen through a blurry/partial pose are rejected
+        row['conf'] = round(float(np.mean([lm[keys[k]][2] for k in ('shoulder', 'elbow', 'wrist')])), 3) if lm else None
+        row['aspect'] = asp  # upright frame width / height
+        rows.append(row)
     return rows, fps
 
 
-def make_row(frame_idx, fps, coords):
+def make_row(frame_idx, fps, coords, aspect=None):
     shoulder, elbow, wrist = coords.get('shoulder'), coords.get('elbow'), coords.get('wrist')
     # Head position relative to shoulder mitigates some camera drift.
     head_relative = ([coords['head'][0]-shoulder[0], coords['head'][1]-shoulder[1]]
                      if coords.get('head') and shoulder else None)
     return {'frame_idx': frame_idx, 'time_s': round(frame_idx/fps, 3), 'points': coords,
-            'elbow_angle_deg': angle(shoulder, elbow, wrist), 'head_relative': head_relative}
+            'elbow_angle_deg': angle(shoulder, elbow, wrist, aspect), 'head_relative': head_relative}
+
+
+def iso_rows(rows):
+    """Copy of rows in square units (x * width/height, y): every angle and distance in the analysis uses these.
+    Coordinates sent back to the app (paths, trajectory) and drawn on frames stay in the normalised frame."""
+    out = []
+    for r in rows:
+        a = r.get('aspect') or 1.0
+        pts = {k: (None if p is None else [p[0] * a, p[1]]) for k, p in r['points'].items()}
+        g = dict(r)
+        g['points'] = pts
+        g['aspect'] = 1.0
+        # elbow_angle_deg is kept: make_row already measured it with the frame aspect
+        s, h = pts.get('shoulder'), pts.get('head')
+        g['head_relative'] = [h[0] - s[0], h[1] - s[1]] if s and h else None
+        out.append(g)
+    return out
 
 
 def frame_aspect(rows):
@@ -170,7 +274,45 @@ def frame_aspect(rows):
     return round(float(np.median(vals)), 4) if vals else None
 
 
-def build_result(path, rows, fps, arm='right', overlay=False, analysis_id=None, view='side', max_throws=None, progress=None):
+TRACK_JITTER_GOOD = 0.08   # median frame-to-frame jerk of the throwing hand, upper-arm lengths (see tracking_quality)
+TRACK_JITTER_POOR = 0.15
+
+
+def tracking_quality(rows, fps, arm_pct, side_info=None):
+    """How trustworthy the pose track is, for the app's confidence: {'quality', 'jitter_ul', 'side_flipped', 'notes'}.
+
+    jitter_ul = median |second difference| of the hand relative to the shoulder per sample, in upper-arm lengths
+    (square units; shoulder widths when wider, i.e. front-on). A tracked arm reads ~0.03-0.05 on the rendered synthetic
+    clips; MediaPipe's guess for a hidden arm is 0.1-0.4. Thresholds are from the synthetic calibration (docs/analysis-calibration.md), not from real
+    footage."""
+    pts = [(r['points']['shoulder'], r['points']['elbow'], r['points']['wrist']) for r in rows]
+    rel = np.array([[w[0] - s[0], w[1] - s[1]] if s and w else [np.nan, np.nan] for s, e, w in pts], dtype=float)
+    ul = [np.hypot(e[0] - s[0], e[1] - s[1]) for s, e, w in pts if s and e]
+    # Body scale: the upper arm, or the shoulder width when it is bigger (front-on the upper arm is foreshortened).
+    sw = [np.hypot(r['points']['other_shoulder'][0] - r['points']['shoulder'][0],
+                   r['points']['other_shoulder'][1] - r['points']['shoulder'][1])
+          for r in rows if r['points'].get('other_shoulder') and r['points'].get('shoulder')]
+    scale = max(float(np.median(ul)) if ul else 0.0, float(np.median(sw)) if sw else 0.0)
+    jitter = None
+    if len(rel) >= 5 and scale > 1e-6:
+        d2 = np.linalg.norm(rel[2:] - 2 * rel[1:-1] + rel[:-2], axis=1)
+        d2 = d2[np.isfinite(d2)]
+        jitter = round(float(np.median(d2) / scale), 3) if len(d2) else None
+    notes = []
+    if jitter is not None and jitter > TRACK_JITTER_GOOD:
+        notes.append('Joint tracking was jumpy (often low light, blur or a partly hidden arm).')
+    if arm_pct < 85:
+        notes.append(f'Throwing arm tracked in {arm_pct:.0f}% of frames.')
+    if fps and fps < 20:
+        notes.append(f'Low frame rate ({fps:.0f} fps): fast parts of the throw are estimated between frames.')
+    poor = (jitter is not None and jitter > TRACK_JITTER_POOR) or arm_pct < 70
+    good = (jitter is None or jitter <= TRACK_JITTER_GOOD) and arm_pct >= 85 and not (fps and fps < 20)
+    return {'quality': 'poor' if poor else 'good' if good else 'fair', 'jitter_ul': jitter,
+            'side_flipped': bool((side_info or {}).get('side_flipped')), 'notes': notes}
+
+
+def build_result(path, rows, fps, arm='right', overlay=False, analysis_id=None, view='side', max_throws=None, progress=None,
+                 side_info=None):
     """Segment throws, compute metrics/tips, render annotated key frames (+ optional overlay MP4)."""
     if len(rows) < 15:
         raise ValueError('Not enough video frames could be analysed.')
@@ -180,6 +322,7 @@ def build_result(path, rows, fps, arm='right', overlay=False, analysis_id=None, 
                          if view == 'front' else 'Use a fixed side-on camera and good lighting.'))
     progress = progress or (lambda stage, frac=0.0: None)
     progress('throws')
+    raw, rows = rows, iso_rows(rows)   # analyse in square units; send/draw normalised coordinates
     # Automatic throw detection from wrist/elbow speed peaks; equal thirds only as a fallback.
     seg = segment_throws(rows, view=view, max_throws=max_throws)
     # Per-candidate reasons (times and motion only, no video) so missed / extra throws can be diagnosed from the logs.
@@ -188,7 +331,11 @@ def build_result(path, rows, fps, arm='right', overlay=False, analysis_id=None, 
              ' '.join(f"{c['time_s']}s:{(c['reason'] or 'kept').split(' (')[0].replace(' ', '_')}" for c in dbg.get('candidates', [])))
     summaries = [summarise_throw(rows, sg['indices'], i+1, sg['peak_index'], seg['wrist_speed'])
                  for i, sg in enumerate(seg['segments'])]
+    for t, sg in zip(summaries, seg['segments']):  # the app draws the path on the film: normalised coordinates
+        t['path'] = throw_path([raw[int(j)] for j in sg['indices']], rows)
     frame = body_frame(rows) if view == 'front' else None
+    asp = frame_aspect(raw) or 1.0
+    draw_frame = (frame[0] / asp if frame[0] else None, frame[1]) if frame else None  # shoulder width in normalised x
     if view == 'front':  # sideways alignment/sway metrics; side-on-only elbow metrics stay in but are flagged n/a
         for t, sg in zip(summaries, seg['segments']):
             t.update(front_metrics(rows, sg['indices'], pick_phases(rows, sg['indices'], sg['peak_index'], seg['wrist_speed']), frame))
@@ -212,10 +359,10 @@ def build_result(path, rows, fps, arm='right', overlay=False, analysis_id=None, 
     out_dir.mkdir(parents=True, exist_ok=True)
     prefix = f'/analysis/{analysis_id}/frames/'
     key_frames, timeline = build_review(rows, seg['segments'], summaries, seg['wrist_speed'], prefix, view)
-    requests = [{'frame_idx': rows[kf['row_index']]['frame_idx'], 'name': kf['frame'],
-                 'points': rows[kf['row_index']]['points'], 'elbow_angle_deg': kf['elbow_angle_deg'],
+    requests = [{'frame_idx': raw[kf['row_index']]['frame_idx'], 'name': kf['frame'],
+                 'points': raw[kf['row_index']]['points'], 'elbow_angle_deg': kf['elbow_angle_deg'],
                  'label': f"Throw {t['throw']} - {kf['label']}", 'caption': kf['caption'], 'time_s': kf['time_s'],
-                 'view': view, 'body': frame}
+                 'view': view, 'body': draw_frame}
                 for t, frames in zip(summaries, key_frames) for kf in frames]
     progress('frames')
     try:
@@ -236,8 +383,8 @@ def build_result(path, rows, fps, arm='right', overlay=False, analysis_id=None, 
     if overlay:
         progress('overlay', 0.0)
         try:
-            done = render_overlay_video(path, rows, [(t['throw'], t['start_s'], t['end_s'], t.get('peak_time_s')) for t in summaries],
-                                        out_dir / 'overlay.mp4', view=view, body=frame,
+            done = render_overlay_video(path, raw, [(t['throw'], t['start_s'], t['end_s'], t.get('peak_time_s')) for t in summaries],
+                                        out_dir / 'overlay.mp4', view=view, body=draw_frame,
                                         on_progress=lambda f: progress('overlay', f))
         except Exception:
             done = None
@@ -257,10 +404,11 @@ def build_result(path, rows, fps, arm='right', overlay=False, analysis_id=None, 
                                + '2D normalized image coordinates; camera perspective and body size affect values. Not validated as coaching advice.',
             'not_measured':(['elbow_drop', 'release_angle', 'follow_through_angle', 'tempo'] if view == 'front' else []),
             'throws':summaries, 'timeline':timeline, 'overlay_url':overlay_url, 'overlay_note':overlay_note,
-            'frame_aspect':frame_aspect(rows),
+            'frame_aspect':frame_aspect(raw),
+            'tracking':tracking_quality(rows, fps, arm_pct, side_info),
             'trajectory':[{'time_s':r['time_s'], 'head':r['points']['head'], 'elbow':r['points']['elbow'],
-                           'wrist':r['points']['wrist'], 'elbow_angle_deg':r['elbow_angle_deg']}
-                          for r in rows[::max(1,len(rows)//120)]]}
+                           'wrist':r['points']['wrist'], 'elbow_angle_deg':g['elbow_angle_deg']}
+                          for r, g in list(zip(raw, rows))[::max(1,len(rows)//120)]]}
 
 
 # Job progress: each stage owns a slice of 0..1 so the app can show one honest progress bar.
@@ -276,8 +424,9 @@ def analyse(path, arm='right', overlay=False, view='side', max_throws=None, repo
             lo, hi = STAGES[stage]
             report(stage, round(lo + (hi - lo) * max(0.0, min(1.0, frac)), 3))
     progress('pose')
-    rows, fps = extract_rows(path, arm, on_progress=lambda f: progress('pose', f))
-    return build_result(path, rows, fps, arm, overlay, view=view, max_throws=max_throws, progress=progress)
+    info = {}
+    rows, fps = extract_rows(path, arm, on_progress=lambda f: progress('pose', f), info=info, view=view)
+    return build_result(path, rows, fps, arm, overlay, view=view, max_throws=max_throws, progress=progress, side_info=info)
 
 
 # Tester invite page: a tappable https link (WhatsApp won't link exp://) that hands off to Expo Go.
@@ -357,7 +506,7 @@ def open_in_expo_go():
 
 @app.get('/health')
 def health():
-    return {'ok':True, 'version':VERSION, 'views':list(VIEWS), 'features':['job_progress', 'mechanics', 'mechanics_detail', 'queue_position', 'job_retry', 'install_id', 'limits']}
+    return {'ok':True, 'version':VERSION, 'views':list(VIEWS), 'features':['job_progress', 'mechanics', 'mechanics_detail', 'queue_position', 'job_retry', 'install_id', 'limits', 'calibrated', 'tracking']}
 
 
 @app.get('/limits')

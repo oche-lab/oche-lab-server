@@ -38,7 +38,7 @@ DEFAULTS = {
     'allow_legacy': True,
 }
 
-_lock = threading.Lock()
+_lock = threading.RLock()  # re-entrant: save_job() holds it and _conn() may call configure()
 _db = None
 _cfg = {}
 

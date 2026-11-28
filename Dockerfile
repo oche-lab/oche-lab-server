@@ -1,5 +1,5 @@
 # Oche Lab Motion API container (Render, Hugging Face Spaces Docker SDK, Fly, Cloud Run, ...).
-# On small hosts (Render free: 512 MB, 0.1 CPU) set LOW_MEM=1 for the lite pose model.
+# On small hosts (512 MB hosts) set LOW_MEM=1 for the lite pose model.
 FROM python:3.12-slim
 
 # libgl1/libglib2.0-0: OpenCV + MediaPipe runtime libs. ffmpeg: H.264 transcode for the overlay MP4.
