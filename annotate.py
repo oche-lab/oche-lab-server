@@ -5,6 +5,7 @@ Needs cv2 + numpy only (no mediapipe), so it can be exercised on synthetic frame
 import shutil
 import subprocess
 import textwrap
+import threading
 from pathlib import Path
 
 import cv2
@@ -14,8 +15,11 @@ FRAME_MAX_SIDE = 720          # key-frame JPEGs are downscaled to this
 JPEG_QUALITY = 80
 OVERLAY_MAX_SIDE = 640        # overlay video resolution cap
 OVERLAY_MAX_SECONDS = 60      # only the first N seconds are rendered
-OVERLAY_CODECS = ('avc1', 'H264')  # iOS needs H.264. Fallback: write mp4v, then transcode with ffmpeg if installed
+OVERLAY_CODECS = ('avc1', 'H264')  # iOS needs H.264. Fallback: stream frames into ffmpeg's libx264 (see _FfmpegPipe)
 FFMPEG_TIMEOUT_S = 90
+# Replay encode (iOS-safe: H.264 + yuv420p + faststart). superfast + crf 28 is ~40% quicker than veryfast at the same size.
+FFMPEG_ENCODE = ['-c:v', 'libx264', '-preset', 'superfast', '-crf', '28', '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+                 '-an', '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', '-metadata:s:v:0', 'rotate=0']  # even width/height: libx264 needs it
 
 # BGR colours
 ARM = (61, 31, 255)        # neon red (BGR #FF1F3D): shoulder-elbow-wrist
@@ -235,6 +239,52 @@ def _phase_at(t, start, end, peak):
     return 'Follow-through'
 
 
+class _FfmpegPipe:
+    """Minimal cv2.VideoWriter stand-in that streams BGR frames straight into ffmpeg's H.264 encoder.
+    Saves writing and re-decoding an intermediate mp4v file. release() leaves out_path as a finished MP4 or deletes it."""
+
+    def __init__(self, out_path, size, fps):
+        self.out_path, self.ok = Path(out_path), True
+        cmd = ['ffmpeg', '-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-s', f'{size[0]}x{size[1]}',
+               '-r', f'{fps:.5f}', '-i', 'pipe:0'] + FFMPEG_ENCODE + [str(self.out_path)]
+        try:
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            self.proc, self.ok = None, False
+        if self.proc:  # safety net: never let a stuck encoder hold the single worker for long
+            self._kill = threading.Timer(FFMPEG_TIMEOUT_S * 4, self.proc.kill)
+            self._kill.daemon = True
+            self._kill.start()
+
+    def isOpened(self):
+        return self.ok
+
+    def write(self, img):
+        if not self.ok:
+            return
+        try:
+            self.proc.stdin.write(np.ascontiguousarray(img, dtype=np.uint8).tobytes())
+        except (BrokenPipeError, OSError, ValueError):
+            self.ok = False
+
+    def release(self):
+        if not self.proc:
+            return
+        try:
+            self.proc.stdin.close()
+        except (BrokenPipeError, OSError):
+            self.ok = False
+        try:
+            rc = self.proc.wait(timeout=FFMPEG_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+            rc = -1
+        self._kill.cancel()
+        if rc != 0 or not self.ok:
+            self.out_path.unlink(missing_ok=True)
+
+
 def render_overlay_video(video_path, rows, windows, out_path, view='side', body=None, on_progress=None):
     """Annotated MP4 of the clip (first OVERLAY_MAX_SECONDS). rows need 'frame_idx', 'time_s', 'points',
     'elbow_angle_deg'; windows: [(throw_no, start_s, end_s[, peak_s])]. Returns out_path or None if no H.264 encoder."""
@@ -248,7 +298,7 @@ def render_overlay_video(video_path, rows, windows, out_path, view='side', body=
     first = _fit(frame, OVERLAY_MAX_SIDE)
     size = (first.shape[1], first.shape[0])
     out_path = Path(out_path)
-    target, writer, transcode = out_path, None, False
+    writer = None
     for codec in OVERLAY_CODECS:
         wr = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*codec), fps, size)
         if wr.isOpened():
@@ -256,8 +306,7 @@ def render_overlay_video(video_path, rows, windows, out_path, view='side', body=
             break
         wr.release()
     if writer is None and shutil.which('ffmpeg'):
-        target, transcode = out_path.with_suffix('.raw.mp4'), True
-        writer = cv2.VideoWriter(str(target), cv2.VideoWriter_fourcc(*'mp4v'), fps, size)
+        writer = _FfmpegPipe(out_path, size, fps)
         if not writer.isOpened():
             writer = None
     if writer is None:
@@ -295,13 +344,4 @@ def render_overlay_video(video_path, rows, windows, out_path, view='side', body=
     finally:
         writer.release()
         cap.release()
-    if transcode:
-        try:
-            subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', str(target), '-c:v', 'libx264', '-preset', 'veryfast',
-                            '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-an', '-metadata:s:v:0', 'rotate=0', str(out_path)],
-                           check=True, timeout=FFMPEG_TIMEOUT_S, capture_output=True)
-        except (subprocess.SubprocessError, OSError):
-            out_path.unlink(missing_ok=True)
-        finally:
-            target.unlink(missing_ok=True)
     return out_path if out_path.exists() and out_path.stat().st_size > 0 else None
